@@ -124,9 +124,9 @@ DELIVERY_ECHO_TIMEOUT = 120  # seconds without an echo before a sent message is 
 DELIVERY_PENDING_CAP = 200  # entries kept; oldest pruned first on write
 QUOTE_CACHE_FILE = os.path.join(BRIDGE, "quote_cache.json")  # msg_id -> quoted original {text, kind, from, at, media_path?}; plus svr_id -> msg_id
 QUOTE_CACHE_LOCK_FILE = os.path.join(BRIDGE, "quote_cache.lock")  # inter-process lock for cache read-modify-write
-QUOTE_CACHE_TTL = 30 * 86400  # quoted originals older than this are pruned on write (mirrors official text retention)
-QUOTE_CACHE_CAP = 10000  # entries kept; oldest pruned first on write (mirrors official per-account cap)
-MEDIA_MAX_BYTES = 100 * 1024 * 1024  # media sends refuse above this size:
+QUOTE_CACHE_TTL = 1 * 86400  # PILOT: shortened from 30d  # quoted originals older than this are pruned on write (mirrors official text retention)
+QUOTE_CACHE_CAP = 1000  # PILOT: lowered from 10000  # entries kept; oldest pruned first on write (mirrors official per-account cap)
+MEDIA_MAX_BYTES = 20 * 1024 * 1024  # PILOT: lowered from 100MB  # media sends refuse above this size:
 # the protocol needs the whole file AES-encrypted and uploaded in one
 # POST, so a send reads the file fully into memory (plus ciphertext).
 # Refusing up front beats letting a huge file exhaust process memory;
@@ -153,6 +153,18 @@ MEDIA_DOWNLOAD_TOTAL_TIMEOUT_SECS = 300
 # is refused before its ciphertext can exhaust poll's memory.
 MEDIA_DIR = os.path.join(BRIDGE, "media")
 CDN_BASE_URL = "https://novac2c.cdn.weixin.qq.com/c2c"
+# --- PILOT minimal-subset controls (2026-12-27) ---
+PILOT_KILL_SWITCH_FILE = os.path.join(BRIDGE, "KILL_SWITCH")
+PILOT_PROACTIVE_RATE_FILE = os.path.join(BRIDGE, "proactive_rate.json")
+PILOT_PROACTIVE_PER_HOUR = 10
+PILOT_PROACTIVE_PER_DAY = 30
+PILOT_UNKNOWN_DIAG_DIR = os.path.join(BRIDGE, "unknown_diag")
+PILOT_UNKNOWN_DIAG_TTL = 3 * 86400
+PILOT_DISABLED_COMMANDS = frozenset({
+    "version-check", "update-to", "update-offer-check",
+    "subscribe", "unsubscribe", "append-chatlog", "rotate-chatlog",
+    "daemon", "warm-typing", "rollback",
+})
 
 # MessageItemType: TEXT=1, IMAGE=2, VOICE=3, FILE=4, VIDEO=5
 ITEM_TYPE_NAMES = {1: "text", 2: "image", 3: "voice", 4: "file", 5: "video"}
@@ -3740,6 +3752,7 @@ def _poll_round():
                 # still flows into the commit block, so the cursor
                 # advances exactly as before — only the loss is fixed.
                 entry["text"] = f"[未知消息类型 {t}]"
+                entry["unknown_diag"] = _pilot_unknown_diag(item, m)
             ref_msg = item.get("ref_msg")
             if isinstance(ref_msg, dict) and ref_msg:
                 ref_item = ref_msg.get("message_item") or {}
@@ -3803,6 +3816,9 @@ def _poll_round():
 
 
 def cmd_poll():
+    if _pilot_kill_switch_on():
+        print('KILLED')
+        return 1
     """CLI wrapper for _poll_round: prints the JSON payload on success,
     the legacy one-line markers otherwise. Exit 0 ok / 1 no-token or
     poll error / 2 token expired / 3 token stale (backoff window)."""
@@ -4622,7 +4638,80 @@ def _validate_send_text(text):
 
 
 @_keyed_send_locked
+
+# --- PILOT guards ---
+def _pilot_kill_switch_on():
+    return os.path.exists(PILOT_KILL_SWITCH_FILE)
+
+def _pilot_recipient_guard(to_user_id, kind):
+    """Kill switch + Owner-only recipient check. Returns error str or None."""
+    if _pilot_kill_switch_on():
+        return "KILLED:kill switch on"
+    try:
+        owners = load_owner_ids()
+    except Exception:
+        return "OWNER_CONFIG_ERROR:refusing to send"
+    if not owners or str(to_user_id) not in owners:
+        return "NOT_OWNER:refusing to send to non-owner"
+    return None
+
+def _pilot_proactive_rate_guard():
+    """10/hour, 30/day proactive cap. Records allowed attempts. Error str or None."""
+    now = int(time.time())
+    stamps = []
+    try:
+        with open(PILOT_PROACTIVE_RATE_FILE) as f:
+            stamps = [int(x) for x in json.load(f) if now - int(x) < 86400]
+    except Exception:
+        stamps = []
+    if sum(1 for x in stamps if now - x < 3600) >= PILOT_PROACTIVE_PER_HOUR:
+        return "RATE_LIMITED:proactive hourly cap"
+    if len(stamps) >= PILOT_PROACTIVE_PER_DAY:
+        return "RATE_LIMITED:proactive daily cap"
+    stamps.append(now)
+    tmp = PILOT_PROACTIVE_RATE_FILE + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(stamps, f)
+    os.replace(tmp, PILOT_PROACTIVE_RATE_FILE)
+    return None
+
+def _pilot_sanitize(obj):
+    if isinstance(obj, dict):
+        return {k: _pilot_sanitize(v) for k, v in obj.items()
+                if not any(w in k.lower() for w in ("token", "secret", "aes", "password"))}
+    if isinstance(obj, list):
+        return [_pilot_sanitize(v) for v in obj[:20]]
+    if isinstance(obj, str):
+        return obj[:2000]
+    return obj
+
+def _pilot_unknown_diag(item, msg):
+    """Retain sanitized unknown-type item for card-forward diagnosis. 0600, 3d TTL."""
+    try:
+        os.makedirs(PILOT_UNKNOWN_DIAG_DIR, mode=0o700, exist_ok=True)
+        now = int(time.time())
+        for name in os.listdir(PILOT_UNKNOWN_DIAG_DIR):
+            fp = os.path.join(PILOT_UNKNOWN_DIAG_DIR, name)
+            try:
+                if now - os.path.getmtime(fp) > PILOT_UNKNOWN_DIAG_TTL:
+                    os.remove(fp)
+            except OSError:
+                pass
+        name = f"{now}-{msg.get('message_id', 'noid')}.json"
+        fp = os.path.join(PILOT_UNKNOWN_DIAG_DIR, name)
+        fd = os.open(fp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump({"at": now, "item": _pilot_sanitize(item)}, f, ensure_ascii=False)
+        return name
+    except Exception:
+        return None
+
 def cmd_proactive(to_user_id, text, key=None):
+    _e = _pilot_recipient_guard(to_user_id, 'proactive') or _pilot_proactive_rate_guard()
+    if _e:
+        print(_e)
+        return 1
     """主动推送：先用缓存的 context_token，失败则去掉 token 重试一次。
     Trust boundary (review 2026-12-15, round 4, L-02): this command
     does NOT check whether to_user_id is an owner. No recipient
@@ -4757,6 +4846,10 @@ def cmd_proactive(to_user_id, text, key=None):
 
 @_keyed_send_locked
 def cmd_send(to_user_id, context_token, text, key=None):
+    _e = _pilot_recipient_guard(to_user_id, 'send')
+    if _e:
+        print(_e)
+        return 1
     """发送回复。网络层失败时用相同 client_id 最多重试一次；应用层明确失败不重试。
     key 不为空时：账本已有该 key 的成功记录直接返回已发送，不再调用 API；
     否则先落意图（含固定 client_id）再发送，成功后标记已发送——重试复用
@@ -4942,6 +5035,10 @@ def _do_typing(to_user_id, status_word):
 
 
 def cmd_typing(to_user_id, status_word):
+    _e = _pilot_recipient_guard(to_user_id, 'typing')
+    if _e:
+        print(_e)
+        return 1
     """显示/取消"正在输入"状态：status_word = start | stop。这是装饰性功能，
     失败绝不影响正常回复流程（调用方应忽略失败）。"""
     ok, message = _do_typing(to_user_id, status_word)
@@ -5825,6 +5922,10 @@ def _media_item(path, up, media_type, playtime_ms=0):
 
 @_keyed_send_locked
 def cmd_send_media(to_user_id, context_token, path, media_type, playtime_ms=0, key=None):
+    _e = _pilot_recipient_guard(to_user_id, 'media')
+    if _e:
+        print(_e)
+        return 1
     """发送图片/视频/文件（回复模式，需 context_token）。"""
     s = load_session()
     token = s.get("bot_token")
@@ -5955,6 +6056,10 @@ def cmd_send_media(to_user_id, context_token, path, media_type, playtime_ms=0, k
 
 @_keyed_send_locked
 def cmd_proactive_media(to_user_id, path, media_type, playtime_ms=0, key=None):
+    _e = _pilot_recipient_guard(to_user_id, 'media') or _pilot_proactive_rate_guard()
+    if _e:
+        print(_e)
+        return 1
     """主动推送图片/视频/文件：用缓存的 context_token，失败则去掉 token 重试一次。"""
     s = load_session()
     token = s.get("bot_token")
@@ -7321,6 +7426,9 @@ def main(argv):
     """CLI dispatch. Returns an exit code (does not call sys.exit itself,
     so tests can call it directly)."""
     cmd = argv[1] if len(argv) > 1 else ""
+    if cmd in PILOT_DISABLED_COMMANDS:
+        print(f"DISABLED:{cmd} disabled in pilot minimal subset")
+        return 2
     if cmd == "qrcode":
         return cmd_qrcode()
     if cmd == "login":
