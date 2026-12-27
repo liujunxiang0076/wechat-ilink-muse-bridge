@@ -277,8 +277,16 @@ wake_claim_fresh() {
   fi
   return 1
 }
+pending_age() {
+  local mt
+  mt=$(stat -c %Y "$PENDING" 2>/dev/null || echo 0)
+  echo $(( $(date +%s) - mt ))
+}
 wake_messages() {
-  if wake_claim_fresh; then
+  # Claim suppression must not strand a batch: if pending has waited
+  # >60s with no processing file, the woken worker never claimed it
+  # (notification delay / died) — force a fresh wake.
+  if wake_claim_fresh && { [ "$(pending_age)" -lt 60 ] || [ -f "$PROC" ]; }; then
     log "wake claim fresh, duplicate wake suppressed ($1)"
     silent "worker already woken, claim fresh"
   fi
@@ -604,9 +612,19 @@ if [ -s "$PENDING" ]; then
     if [ "$DRY" != "1" ]; then
       "${PILOT_PYTHON:-$HOME/workspace/wechat-bridge-pilot/venv/bin/python}" "${ILINK_CLIENT:-$HOME/workspace/wechat-bridge-pilot/repo/ilink.py}" fetch-media >>"$POLLLOG" 2>&1 || log "fetch-media failed (see poll log)"
     fi
-    if warm_alive; then
+    if warm_alive && [ "$(pending_age)" -lt 10 ]; then
       log "warm worker on duty, $cnt pending left to it"
       silent "warm worker on duty"
+    elif warm_alive; then
+      # Warm waiter exits within ~2s of a batch landing, but the
+      # worker agent can take ~50s to receive the background-exec
+      # completion and claim it; heartbeat then goes stale (45s)
+      # before the hook would wake anyone. Don't wait for that:
+      # pending unclaimed for 10s means the warm worker is not
+      # actually claiming — wake a fresh worker now. Atomic mv
+      # claim arbitrates if both race; no duplicate replies.
+      log "warm worker not claiming after $(pending_age)s, fallback wake"
+      wake_messages "pending_wechat_messages" "{\"count\":$cnt,\"pending_file\":\"$PENDING\"$extra}"
     else
       wake_messages "pending_wechat_messages" "{\"count\":$cnt,\"pending_file\":\"$PENDING\"$extra}"
     fi
