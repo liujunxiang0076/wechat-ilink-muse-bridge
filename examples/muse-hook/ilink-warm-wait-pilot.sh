@@ -20,7 +20,7 @@
 #                 since it started — exit (next message wakes fresh)
 #
 # Env: ILINK_HOOK_STATE_DIR (legacy alias ILINK_HOOK_STATE),
-#      ILINK_WARM_IDLE (default 180), ILINK_WARM_TOTAL (default 1800),
+#      ILINK_WARM_IDLE (default 600), ILINK_WARM_TOTAL (default 1800),
 #      ILINK_WARM_POLL (default 5).
 set -uo pipefail
 # M-04 (same as ilink-watch.sh): the warm marker is written via a
@@ -31,8 +31,8 @@ STATE_DIR=${ILINK_HOOK_STATE_DIR:-${ILINK_HOOK_STATE:-$HOME/workspace/wechat-bri
 BRIDGE=${ILINK_DATA_DIR:-$HOME/workspace/wechat-bridge-pilot/data}
 WARM=$STATE_DIR/ilink-warm.json
 PENDING=$STATE_DIR/ilink-pending.json
-IDLE=${ILINK_WARM_IDLE:-180}
-TOTAL=${ILINK_WARM_TOTAL:-600}  # PILOT: 10-minute session cap
+IDLE=${ILINK_WARM_IDLE:-600}  # PILOT round2: 10-min idle window
+TOTAL=${ILINK_WARM_TOTAL:-1800}  # PILOT round2: 30-minute session cap (upstream design max)
 POLL=${ILINK_WARM_POLL:-2}  # PILOT: claim follow-ups within ~2s
 
 now_s=$(date +%s)
